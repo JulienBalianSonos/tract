@@ -266,7 +266,9 @@ impl FlashSdpaOp {
                     && mask
                         .slice(s!(mb, mh, q_range.clone(), kv_range.clone()))
                         .iter()
-                        .all(|x| *x < -65503.0)
+                        // Finite additive biases still carry softmax mass,
+                        // including f16::MIN and f32::MIN for fully masked rows.
+                        .all(|x| *x == f32::NEG_INFINITY)
                 {
                     continue;
                 }
@@ -352,6 +354,36 @@ mod tests {
                 ((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5
             })
             .collect()
+    }
+
+    #[test]
+    fn finite_mask_blocks_keep_their_softmax_mass() -> TractResult<()> {
+        // Cross the 32-key tile boundary, with a mask broadcast across heads.
+        let q = Array4::<f32>::zeros((1, 2, 3, 4));
+        let k = Array4::<f32>::zeros((1, 2, 65, 4));
+        let v =
+            Array4::from_shape_fn((1, 2, 65, 4), |(_, h, key, d)| (100 * h + 4 * key + d) as f32);
+        let op = FlashSdpaOp { causal: false, scale: None };
+        for bias in [-65504.0, -1e9, f32::MIN, f32::NEG_INFINITY] {
+            for skip_first_tile in [false, true] {
+                let mask = Array4::from_shape_fn((1, 1, 3, 65), |(_, _, _, key)| {
+                    if skip_first_tile && key < 32 { f32::NEG_INFINITY } else { bias }
+                });
+                let got = op.flash_attention_gqa(q.view(), k.view(), v.view(), Some(mask.view()));
+                for ((_, h, _, d), value) in got.indexed_iter() {
+                    let expected = if bias.is_infinite() {
+                        0.0
+                    } else {
+                        (100 * h + d + if skip_first_tile { 192 } else { 128 }) as f32
+                    };
+                    ensure!(
+                        (value - expected).abs() < 1e-4,
+                        "bias={bias}, got {value}, expected {expected}"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
